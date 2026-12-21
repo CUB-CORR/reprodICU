@@ -187,8 +187,8 @@ def _gcs_points(
         .when(gcs.is_not_null())
         .then(
             # If receiving drug treatment for delirium (short- or long-term),
-            # score 1 point even if GCS is 15.
-            pl.when(delirium_treatment).then(1)
+            # score 1 point even if GCS is 15; a lower GCS keeps its own points.
+            pl.when((gcs >= 15) & delirium_treatment).then(1)
               .when(gcs >= 15).then(0)
               .when(gcs >= 13).then(1)
               .when(gcs >=  9).then(2)
@@ -256,10 +256,10 @@ def _creatinine_points(crea: pl.Expr, rrt: pl.Expr) -> pl.Expr:
 def _uo_points(uo_df: pl.LazyFrame) -> pl.LazyFrame:
     """
     Urine output
-    <0.5 mL/kg/h for 6–12 h     +2
-    <0.5 mL/kg/h for  ≥12 h     +3
+    <0.5 mL/kg/h for 6–12 h     +1
+    <0.5 mL/kg/h for  ≥12 h     +2
     <0.3 mL/kg/h for  ≥24 h
-       or anuria for  ≥12 h     +4
+       or anuria for  ≥12 h     +3  # 4 points are for RRT only
 
     Arguments
     ---------
@@ -297,14 +297,14 @@ def _uo_points(uo_df: pl.LazyFrame) -> pl.LazyFrame:
         .select(
             STAY_KEY,
             "timeframe",
-            # 4 points: <0.3 mL/kg/h for >=24h
-            pl.when(pl.col("uo_24h_avg") < 0.3).then(4)
-            # 4 points: anuria for >=12h
-            .when(pl.col("anuria_hours_12h") >= 12).then(4)
-            # 3 points: <0.5 mL/kg/h for >=12h
-            .when(pl.col("uo_12h_avg") < 0.5).then(3)
-            # 2 points: <0.5 mL/kg/h for 6-12h
-            .when(pl.col("uo_6h_avg") < 0.5).then(2)
+            # 3 points: <0.3 mL/kg/h for >=24h
+            pl.when(pl.col("uo_24h_avg") < 0.3).then(3)
+            # 3 points: anuria for >=12h
+            .when(pl.col("anuria_hours_12h") >= 12).then(3)
+            # 2 points: <0.5 mL/kg/h for >=12h
+            .when(pl.col("uo_12h_avg") < 0.5).then(2)
+            # 1 point: <0.5 mL/kg/h for 6-12h
+            .when(pl.col("uo_6h_avg") < 0.5).then(1)
             .otherwise(None)
             .alias("uo_points"),
         )
@@ -355,28 +355,21 @@ def _vasopressor_points(
     """
     # Extract helper expressions for clarity
     nor_epi_sum = norepinephrine.fill_null(0) + epinephrine.fill_null(0)
-    dopamine_only = dopamine.is_not_null() & pl.all_horizontal(
-        dobutamine.is_null(),
-        epinephrine.is_null(),
-        norepinephrine.is_null(),
-        phenylephrine.is_null(),
-        vasopressin.is_null(),
+    # a rate of 0 is an agent not being given (TIME_WEIGHTED_MEAN_RATE returns 0
+    # for the agents without an infusion in the window)
+    dopamine_only = (dopamine.fill_null(0) > 0) & pl.all_horizontal(
+        dobutamine.fill_null(0) <= 0,
+        epinephrine.fill_null(0) <= 0,
+        norepinephrine.fill_null(0) <= 0,
+        phenylephrine.fill_null(0) <= 0,
+        vasopressin.fill_null(0) <= 0,
     )
-    # a rate of 0 is an agent not being given
     has_other_agent = pl.any_horizontal(
         dopamine > 0,
         dobutamine > 0,
         phenylephrine > 0,
         vasopressin > 0,
     ).fill_null(False)
-    has_any_agent = pl.any_horizontal(
-        dopamine.is_not_null(),
-        dobutamine.is_not_null(),
-        epinephrine.is_not_null(),
-        norepinephrine.is_not_null(),
-        phenylephrine.is_not_null(),
-        vasopressin.is_not_null(),
-    )
 
     return (
         # Dopamine as sole agent: special cutoffs per spec
@@ -397,7 +390,7 @@ def _vasopressor_points(
         # Low-dose vasopressor alone: 2 points
         .when(nor_epi_sum > 0).then(2)
         # Any other vasoactive agent: 2 points
-        .when(has_any_agent).then(2)
+        .when(has_other_agent).then(2)
         # No vasoactive agents: 0 points
         .otherwise(0)
     ) # fmt: skip
@@ -446,7 +439,7 @@ def get_vasopressor_points(
     drug_ingredient_col = "Drug Ingredient"
     drug_start_col = "Drug Start Relative to Admission (seconds)"
     drug_end_col = "Drug End Relative to Admission (seconds)"
-    drug_rate_col = "Drug Rate"
+    drug_rate_col = "Drug Rate (fixed units)"  # mcg/kg/min, from ALIGNED_UNITS
 
     VASOACTIVE_AGENTS = [
         "dobutamine",
@@ -458,13 +451,30 @@ def get_vasopressor_points(
     ]
 
     # Normalize to mcg/kg/min
+    per_agent = [STAY_KEY, drug_ingredient_col]
     vp_tf = (
-        meds.filter(
-            pl.col(drug_ingredient_col).is_in(VASOACTIVE_AGENTS),
-            # filter for infusions of at least 1 hour
-            (pl.col(drug_end_col) - pl.col(drug_start_col)) >= SECONDS_IN_1H,
-        )
+        meds.filter(pl.col(drug_ingredient_col).is_in(VASOACTIVE_AGENTS))
         .pipe(ALIGNED_UNITS, patient_information=patient_information)
+        .filter(pl.col(drug_rate_col) > 0)
+        # keep infusions of at least 1 hour; a rate change starts a new row, so
+        # rows that follow each other without a gap are one infusion
+        .sort(*per_agent, drug_start_col)
+        .with_columns(
+            (
+                pl.col(drug_start_col)
+                > pl.col(drug_end_col).cum_max().shift(1).over(per_agent)
+            )
+            .fill_null(True)
+            .cum_sum()
+            .over(per_agent)
+            .alias("infusion")
+        )
+        .filter(
+            (pl.col(drug_end_col).max() - pl.col(drug_start_col).min()).over(
+                *per_agent, "infusion"
+            )
+            >= SECONDS_IN_1H
+        )
         .join(ALL_STAYS_T0, on=STAY_KEY, how="inner")
         .with_columns(
             pl.col(drug_start_col)
@@ -510,7 +520,12 @@ def get_vasopressor_points(
             STAY_KEY,
             pl.col("Window Relative to T_0").alias("timeframe"),
             _vasopressor_points(
-                *[pl.col(agent) for agent in VASOACTIVE_AGENTS]  # ABC-sorted
+                dopamine=pl.col("dopamine"),
+                dobutamine=pl.col("dobutamine"),
+                epinephrine=pl.col("epinephrine"),
+                norepinephrine=pl.col("norepinephrine"),
+                phenylephrine=pl.col("phenylephrine"),
+                vasopressin=pl.col("vasopressin (USP)"),
             ).alias("vasopressor_points"),
         )
     )
@@ -639,6 +654,7 @@ def SOFA2(
     # RRT
     rrt = rrt.lazy()
     rrt_start_col = "Renal Replacement Therapy Start Relative to Admission (seconds)" # fmt: skip
+    rrt_end_col = "Renal Replacement Therapy End Relative to Admission (seconds)"
 
     # Meds
     meds = medications.lazy()
@@ -799,10 +815,18 @@ def SOFA2(
         rrt.join(ctx.all_stays_t0, on=STAY_KEY, how="inner")
         .with_columns(
             pl.lit(True).alias("rrt"),
-            timeframe=(pl.col(rrt_start_col) - pl.col("T_0"))
-            .floordiv(window.window_size)
-            .cast(int),
+            # every timeframe from the start to the end of the therapy
+            timeframe=pl.int_ranges(
+                (pl.col(rrt_start_col) - pl.col("T_0"))
+                .floordiv(window.window_size)
+                .cast(int),
+                (pl.max_horizontal(rrt_start_col, rrt_end_col) - pl.col("T_0"))
+                .floordiv(window.window_size)
+                .cast(int)
+                .add(1),
+            ),
         )
+        .explode("timeframe")
         .group_by(STAY_KEY, "timeframe")
         .agg(pl.col("rrt").max())
     )
